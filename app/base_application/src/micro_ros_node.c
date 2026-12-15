@@ -28,6 +28,9 @@ LOG_MODULE_REGISTER(micro_ros_node, LOG_LEVEL_DBG);
 
 #define UPDATE_CHUNK_SIZE 1024
 
+// Period of the agent time re-sync.
+#define ROS_TIME_SYNC_PERIOD_MS 1000
+
 static rclc_executor_t executor;
 static rcl_publisher_t odom_publisher;
 static rcl_publisher_t scan_publisher;
@@ -61,6 +64,17 @@ static int chunk_id = 0;
 static uint8_t version[3] = { 0, 0, 0 };
 
 enum states state;
+
+// Syncs the ROS time offset used for message stamps. Keeps the previous offset on failure.
+static bool sync_ros_time(int timeout_ms)
+{
+    if (rmw_uros_sync_session(timeout_ms) != RMW_RET_OK) {
+        return false;
+    }
+
+    ros_timestamp = rmw_uros_epoch_millis() - k_uptime_get();
+    return true;
+}
 
 void subscription_callback(const void *msgin)
 {
@@ -458,8 +472,9 @@ int init_micro_ros_node(void)
     }
 
     // Synchronize time
-    rmw_uros_sync_session(1000);
-    ros_timestamp = rmw_uros_epoch_millis() - k_uptime_get();
+    if (!sync_ros_time(1000)) {
+        LOG_ERR("Time sync failed, stamps will be wrong until the next sync");
+    }
 
     if (iniatialized) {
         // Initialize base interface
@@ -530,6 +545,8 @@ void enable_cmd_vel(void)
 
 void spin_micro_ros_node(void)
 {
+    int64_t last_time_sync_uptime = 0;
+
     state = WAITING;
 
     while (1) {
@@ -547,6 +564,7 @@ void spin_micro_ros_node(void)
                     micro_ros_node_get_last_version();
 
                     state = CONNECTED;
+                    last_time_sync_uptime = k_uptime_get();
                 } else {
                     LOG_ERR("Failed to initialize micro-ROS node");
                     state = DISCONNECTED;
@@ -556,6 +574,14 @@ void spin_micro_ros_node(void)
                 int ret = rmw_uros_ping_agent(100, 10);
                 if (ret != RMW_RET_OK) {
                     state = DISCONNECTED;
+                    break;
+                }
+                if (k_uptime_get() - last_time_sync_uptime >= ROS_TIME_SYNC_PERIOD_MS) {
+                    last_time_sync_uptime = k_uptime_get();
+                    // Short timeout: this blocks the spin loop
+                    if (!sync_ros_time(100)) {
+                        LOG_WRN("Periodic time sync failed, keeping previous offset");
+                    }
                 }
                 if (state == CONNECTED) {
                     LOG_DBG("Spinning micro-ROS node");
