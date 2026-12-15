@@ -83,6 +83,8 @@ void lidar_scan_callback(const float *range_to_send,
     char frame_id[75];
     snprintf(frame_id, sizeof(frame_id), "%s/lds_01_link", namespace);
     scan.header.frame_id.data = frame_id;
+    scan.header.frame_id.size = strlen(frame_id);
+    scan.header.frame_id.capacity = sizeof(frame_id);
     scan.header.stamp.sec = (int32_t)((ros_timestamp + k_uptime_get()) / 1000);
     scan.header.stamp.nanosec = (uint32_t)((ros_timestamp + k_uptime_get()) % 1000) * 1000000;
 
@@ -99,10 +101,12 @@ void lidar_scan_callback(const float *range_to_send,
     scan.range_min = 0.02;
     scan.range_max = 12;
 
-    memcpy(scan.ranges.data, range_to_send, NB_POINTS * sizeof(float));
-    memcpy(scan.intensities.data, intensity_to_send, NB_POINTS * sizeof(float));
+    scan.ranges.data = (float *)range_to_send;
     scan.ranges.size = NB_POINTS;
+    scan.ranges.capacity = NB_POINTS;
+    scan.intensities.data = (float *)intensity_to_send;
     scan.intensities.size = NB_POINTS;
+    scan.intensities.capacity = NB_POINTS;
 
     scan.angle_min = start_angle;
     scan.angle_max = end_angle;
@@ -135,6 +139,8 @@ void send_odometry_callback(float x, float y, float theta)
     char frame_id[60];
     snprintf(frame_id, sizeof(frame_id), "%s/odom", namespace);
     pose_stamped_msg.header.frame_id.data = frame_id;
+    pose_stamped_msg.header.frame_id.size = strlen(frame_id);
+    pose_stamped_msg.header.frame_id.capacity = sizeof(frame_id);
 
     pose_stamped_msg.header.stamp.sec = (int32_t)((ros_timestamp + k_uptime_get()) / 1000);
     pose_stamped_msg.header.stamp.nanosec
