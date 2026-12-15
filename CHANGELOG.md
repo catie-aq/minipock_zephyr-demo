@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- [Base Application](app/base_application): Fix LaserScan and PoseStamped message buffers (`frame_id` size/capacity, `ranges`/`intensities` capacity).
+- [Base Application](app/base_application): Fix LiDAR angle truncation caused by integer division.
+- [Base Application](app/base_application): Fix LaserScan `angle_increment`, `angle_max` and wrap-around computation.
+
 ## [v2.2.0]
 
 ### Added
