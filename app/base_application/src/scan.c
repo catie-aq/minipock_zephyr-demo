@@ -1,3 +1,5 @@
+#include <math.h>
+
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
@@ -5,6 +7,10 @@
 #include <rcl/error_handling.h>
 
 #include "scan.h"
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 LOG_MODULE_REGISTER(scan, LOG_LEVEL_INF);
 
@@ -25,8 +31,8 @@ static void trigger_handler(const struct device *dev, const struct sensor_trigge
 
     sensor_channel_get(lidar, SENSOR_CHAN_DISTANCE, val);
 
-    lidar_data.start_angle = val[1].val1 / 100 * 3.14 / 180;
-    lidar_data.end_angle = val[1].val2 / 100 * 3.14 / 180;
+    lidar_data.start_angle = (double)val[1].val1 * (M_PI / 18000.0);
+    lidar_data.end_angle = (double)val[1].val2 * (M_PI / 18000.0);
 
     for (int i = 0; i < NB_POINTS_PER_MSG; i++) {
         lidar_data.ranges[i] = (double)val[i + 2].val1 / 1000.;
