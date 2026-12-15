@@ -1,16 +1,11 @@
-#include <math.h>
-
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 
 #include <rcl/error_handling.h>
 
+#include "math_constants.h"
 #include "scan.h"
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
 
 LOG_MODULE_REGISTER(scan, LOG_LEVEL_INF);
 

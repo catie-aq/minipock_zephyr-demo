@@ -1,5 +1,3 @@
-#include <math.h>
-
 #include <zephyr/kernel.h>
 
 #include <geometry_msgs/msg/pose_stamped.h>
@@ -21,15 +19,12 @@
 
 #include "base_interface.h"
 #include "flash_storage.h"
+#include "math_constants.h"
 #include "micro_ros_node.h"
 #include "scan.h"
 #include "update.h"
 
 LOG_MODULE_REGISTER(micro_ros_node, LOG_LEVEL_DBG);
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
 
 #define UPDATE_CHUNK_SIZE 1024
 
