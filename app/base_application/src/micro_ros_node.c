@@ -1,3 +1,5 @@
+#include <math.h>
+
 #include <zephyr/kernel.h>
 
 #include <geometry_msgs/msg/pose_stamped.h>
@@ -24,6 +26,10 @@
 #include "update.h"
 
 LOG_MODULE_REGISTER(micro_ros_node, LOG_LEVEL_DBG);
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 #define UPDATE_CHUNK_SIZE 1024
 
@@ -88,14 +94,14 @@ void lidar_scan_callback(const float *range_to_send,
     scan.header.stamp.sec = (int32_t)((ros_timestamp + k_uptime_get()) / 1000);
     scan.header.stamp.nanosec = (uint32_t)((ros_timestamp + k_uptime_get()) % 1000) * 1000000;
 
-    double angle_increment = 0;
-    if (start_angle > end_angle) {
-        angle_increment = (6.28 - start_angle + end_angle) / (double)NB_POINTS;
-    } else {
-        angle_increment = (end_angle - start_angle) / (double)NB_POINTS;
+    double span = end_angle - start_angle;
+    if (span < 0) {
+        span += 2.0 * M_PI;
     }
 
-    scan.angle_increment = angle_increment;
+    scan.angle_min = start_angle;
+    scan.angle_increment = span / (double)(NB_POINTS - 1);
+    scan.angle_max = start_angle + span;
     scan.time_increment = 0;
     scan.scan_time = 0.1;
     scan.range_min = 0.02;
@@ -107,9 +113,6 @@ void lidar_scan_callback(const float *range_to_send,
     scan.intensities.data = (float *)intensity_to_send;
     scan.intensities.size = NB_POINTS;
     scan.intensities.capacity = NB_POINTS;
-
-    scan.angle_min = start_angle;
-    scan.angle_max = end_angle;
 
     if (state == CONNECTED) {
         if (rcl_publish(&scan_publisher, &scan, NULL) != RCL_RET_OK) {
