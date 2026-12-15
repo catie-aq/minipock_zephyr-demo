@@ -7,6 +7,7 @@
 - [Base Application](app/base_application): Fix LaserScan and PoseStamped message buffers (`frame_id` size/capacity, `ranges`/`intensities` capacity).
 - [Base Application](app/base_application): Fix LiDAR angle truncation caused by integer division.
 - [Base Application](app/base_application): Fix LaserScan `angle_increment`, `angle_max` and wrap-around computation.
+- [Base Application](app/base_application): Periodically resync the micro-ROS agent time to keep message stamps aligned with the ROS clock.
 
 ## [v2.2.0]
 
