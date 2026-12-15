@@ -11,6 +11,7 @@
 #include <sensor_msgs/msg/laser_scan.h>
 #include <zephyr/dfu/mcuboot.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/crc.h>
 
 #include <minipock_msgs/srv/get_chunk.h>
@@ -55,16 +56,52 @@ static uint64_t ros_timestamp;
 
 bool iniatialized = true;
 
-static bool estop_active = false;
+static atomic_t estop_active = ATOMIC_INIT(0);
 
 static int chunk_id = 0;
 static uint8_t version[3] = { 0, 0, 0 };
 
 enum states state;
 
+/*
+ * micro-ROS is not thread-safe: only micro_ros_spin_thread may call rcl/rmw.
+ * Producer threads (LiDAR, odometry UART) only store their latest data here,
+ * and the spin thread publishes it.
+ */
+K_MUTEX_DEFINE(pending_mutex);
+
+static struct {
+    float ranges[NB_POINTS];
+    float intensities[NB_POINTS];
+    double start_angle;
+    double end_angle;
+    int64_t uptime_ms;
+    bool ready;
+} pending_scan;
+
+static struct {
+    float x;
+    float y;
+    float theta;
+    int64_t uptime_ms;
+    bool ready;
+} pending_odom;
+
+static void set_stamp(builtin_interfaces__msg__Time *stamp, int64_t uptime_ms)
+{
+    uint64_t epoch_ms = ros_timestamp + uptime_ms;
+
+    stamp->sec = (int32_t)(epoch_ms / 1000);
+    stamp->nanosec = (uint32_t)(epoch_ms % 1000) * 1000000;
+}
+
 void subscription_callback(const void *msgin)
 {
     const geometry_msgs__msg__Twist *uros_msg = (const geometry_msgs__msg__Twist *)msgin;
+
+    if (atomic_get(&estop_active)) {
+        return;
+    }
 
     send_command(uros_msg->linear.x,
             uros_msg->linear.y,
@@ -74,20 +111,69 @@ void subscription_callback(const void *msgin)
             uros_msg->angular.z);
 }
 
+/* Called from scan_thread: store data only, no micro-ROS call */
 void lidar_scan_callback(const float *range_to_send,
         const float *intensity_to_send,
         const double start_angle,
         const double end_angle)
 {
+    k_mutex_lock(&pending_mutex, K_FOREVER);
+    memcpy(pending_scan.ranges, range_to_send, sizeof(pending_scan.ranges));
+    memcpy(pending_scan.intensities, intensity_to_send, sizeof(pending_scan.intensities));
+    pending_scan.start_angle = start_angle;
+    pending_scan.end_angle = end_angle;
+    pending_scan.uptime_ms = k_uptime_get();
+    pending_scan.ready = true;
+    k_mutex_unlock(&pending_mutex);
+}
+
+/* Called from uart_rx_thread: store data only, no micro-ROS call */
+void send_odometry_callback(float x, float y, float theta)
+{
+    k_mutex_lock(&pending_mutex, K_FOREVER);
+    pending_odom.x = x;
+    pending_odom.y = y;
+    pending_odom.theta = theta;
+    pending_odom.uptime_ms = k_uptime_get();
+    pending_odom.ready = true;
+    k_mutex_unlock(&pending_mutex);
+}
+
+static void clear_pending_data(void)
+{
+    k_mutex_lock(&pending_mutex, K_FOREVER);
+    pending_scan.ready = false;
+    pending_odom.ready = false;
+    k_mutex_unlock(&pending_mutex);
+}
+
+static void publish_scan(void)
+{
     static sensor_msgs__msg__LaserScan scan;
+    static float ranges[NB_POINTS];
+    static float intensities[NB_POINTS];
+    double start_angle, end_angle;
+    int64_t uptime_ms;
+
+    k_mutex_lock(&pending_mutex, K_FOREVER);
+    if (!pending_scan.ready) {
+        k_mutex_unlock(&pending_mutex);
+        return;
+    }
+    memcpy(ranges, pending_scan.ranges, sizeof(ranges));
+    memcpy(intensities, pending_scan.intensities, sizeof(intensities));
+    start_angle = pending_scan.start_angle;
+    end_angle = pending_scan.end_angle;
+    uptime_ms = pending_scan.uptime_ms;
+    pending_scan.ready = false;
+    k_mutex_unlock(&pending_mutex);
 
     char frame_id[75];
     snprintf(frame_id, sizeof(frame_id), "%s/lds_01_link", namespace);
     scan.header.frame_id.data = frame_id;
     scan.header.frame_id.size = strlen(frame_id);
     scan.header.frame_id.capacity = sizeof(frame_id);
-    scan.header.stamp.sec = (int32_t)((ros_timestamp + k_uptime_get()) / 1000);
-    scan.header.stamp.nanosec = (uint32_t)((ros_timestamp + k_uptime_get()) % 1000) * 1000000;
+    set_stamp(&scan.header.stamp, uptime_ms);
 
     double span = end_angle - start_angle;
     if (span < 0) {
@@ -102,61 +188,55 @@ void lidar_scan_callback(const float *range_to_send,
     scan.range_min = 0.02;
     scan.range_max = 12;
 
-    scan.ranges.data = (float *)range_to_send;
+    scan.ranges.data = ranges;
     scan.ranges.size = NB_POINTS;
     scan.ranges.capacity = NB_POINTS;
-    scan.intensities.data = (float *)intensity_to_send;
+    scan.intensities.data = intensities;
     scan.intensities.size = NB_POINTS;
     scan.intensities.capacity = NB_POINTS;
 
-    if (state == CONNECTED) {
-        if (rcl_publish(&scan_publisher, &scan, NULL) != RCL_RET_OK) {
-            LOG_ERR("Failed to publish message");
-        }
+    if (rcl_publish(&scan_publisher, &scan, NULL) != RCL_RET_OK) {
+        LOG_ERR("Failed to publish message");
     }
 }
 
-void send_odometry_callback(float x, float y, float theta)
+static void publish_odometry(void)
 {
-    // Convert x, y, theta to quaternion
-    float cy = cos((double)theta * 0.5);
-    float sy = sin((double)theta * 0.5);
-    float cp = cos(0.0 * 0.5);
-    float sp = sin(0.0 * 0.5);
-    float cr = cos(0.0 * 0.5);
-    float sr = sin(0.0 * 0.5);
-
-    float q0 = cy * cp * cr + sy * sp * sr;
-    float q1 = cy * cp * sr - sy * sp * cr;
-    float q2 = sy * cp * sr + cy * sp * cr;
-    float q3 = sy * cp * cr - cy * sp * sr;
-
-    // Convert to ROS message
     static geometry_msgs__msg__PoseStamped pose_stamped_msg;
+    float x, y, theta;
+    int64_t uptime_ms;
+
+    k_mutex_lock(&pending_mutex, K_FOREVER);
+    if (!pending_odom.ready) {
+        k_mutex_unlock(&pending_mutex);
+        return;
+    }
+    x = pending_odom.x;
+    y = pending_odom.y;
+    theta = pending_odom.theta;
+    uptime_ms = pending_odom.uptime_ms;
+    pending_odom.ready = false;
+    k_mutex_unlock(&pending_mutex);
 
     char frame_id[60];
     snprintf(frame_id, sizeof(frame_id), "%s/odom", namespace);
     pose_stamped_msg.header.frame_id.data = frame_id;
     pose_stamped_msg.header.frame_id.size = strlen(frame_id);
     pose_stamped_msg.header.frame_id.capacity = sizeof(frame_id);
+    set_stamp(&pose_stamped_msg.header.stamp, uptime_ms);
 
-    pose_stamped_msg.header.stamp.sec = (int32_t)((ros_timestamp + k_uptime_get()) / 1000);
-    pose_stamped_msg.header.stamp.nanosec
-            = (uint32_t)((ros_timestamp + k_uptime_get()) % 1000) * 1000000;
-
-    pose_stamped_msg.pose.position.x = (float)x;
-    pose_stamped_msg.pose.position.y = (float)y;
+    pose_stamped_msg.pose.position.x = x;
+    pose_stamped_msg.pose.position.y = y;
     pose_stamped_msg.pose.position.z = 0;
 
-    pose_stamped_msg.pose.orientation.w = q0;
-    pose_stamped_msg.pose.orientation.x = q1;
-    pose_stamped_msg.pose.orientation.y = q2;
-    pose_stamped_msg.pose.orientation.z = q3;
+    // Yaw-only rotation to quaternion
+    pose_stamped_msg.pose.orientation.w = cos((double)theta * 0.5);
+    pose_stamped_msg.pose.orientation.x = 0;
+    pose_stamped_msg.pose.orientation.y = 0;
+    pose_stamped_msg.pose.orientation.z = sin((double)theta * 0.5);
 
-    if (state == CONNECTED) {
-        if (rcl_publish(&odom_publisher, &pose_stamped_msg, NULL) != RCL_RET_OK) {
-            LOG_ERR("Failed to publish odometry message");
-        }
+    if (rcl_publish(&odom_publisher, &pose_stamped_msg, NULL) != RCL_RET_OK) {
+        LOG_ERR("Failed to publish odometry message");
     }
 }
 
@@ -392,9 +472,7 @@ int init_micro_ros_node(void)
     // Initialize publishers
     init_odometry_publisher(&node);
     init_scan_publisher(&node);
-    if (!estop_active) {
-        init_cmd_vel_subscriber(&node);
-    }
+    init_cmd_vel_subscriber(&node);
 
     // Create client
     char service_name[75];
@@ -502,34 +580,22 @@ const char *get_micro_ros_node_status_string(enum states state)
 
 void disable_cmd_vel(void)
 {
-    estop_active = true;
-
-    if (state != CONNECTED) {
-        LOG_WRN("Cannot disable cmd_vel, node is not connected");
-        return;
-    }
-
-    if (rcl_subscription_fini(&cmd_vel_subscriber, &node) != RCL_RET_OK) {
-        LOG_ERR("Failed to disable cmd_vel subscriber");
-    } else {
-        LOG_INF("cmd_vel subscriber disabled successfully");
-    }
+    atomic_set(&estop_active, 1);
+    LOG_INF("cmd_vel disabled");
 }
 
 void enable_cmd_vel(void)
 {
-    estop_active = false;
-
-    if (state != CONNECTED) {
-        LOG_WRN("Cannot enable cmd_vel, node is not connected");
-        return;
-    }
-
-    init_cmd_vel_subscriber(&node);
+    atomic_set(&estop_active, 0);
+    LOG_INF("cmd_vel enabled");
 }
+
+#define AGENT_PING_PERIOD_MS 1000
 
 void spin_micro_ros_node(void)
 {
+    int64_t last_ping = 0;
+
     state = WAITING;
 
     while (1) {
@@ -546,6 +612,8 @@ void spin_micro_ros_node(void)
 
                     micro_ros_node_get_last_version();
 
+                    clear_pending_data();
+                    last_ping = k_uptime_get();
                     state = CONNECTED;
                 } else {
                     LOG_ERR("Failed to initialize micro-ROS node");
@@ -553,15 +621,20 @@ void spin_micro_ros_node(void)
                 }
                 break;
             case CONNECTED:
-                int ret = rmw_uros_ping_agent(100, 10);
-                if (ret != RMW_RET_OK) {
-                    state = DISCONNECTED;
+                if (k_uptime_get() - last_ping >= AGENT_PING_PERIOD_MS) {
+                    last_ping = k_uptime_get();
+                    if (rmw_uros_ping_agent(100, 10) != RMW_RET_OK) {
+                        state = DISCONNECTED;
+                        break;
+                    }
                 }
-                if (state == CONNECTED) {
-                    LOG_DBG("Spinning micro-ROS node");
-                    rclc_executor_spin_some(&executor, RCL_MS_TO_NS(100));
-                }
-                break;
+                publish_odometry();
+                publish_scan();
+                rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
+                // Short sleep so lower-priority producer threads can always run
+                k_msleep(5);
+                continue;
+
             case DISCONNECTED:
                 LOG_WRN("Agent disconnected");
                 // k_timer_stop(&my_timer);
