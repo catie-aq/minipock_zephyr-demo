@@ -82,7 +82,7 @@ void lidar_scan_callback(const float *range_to_send,
     static sensor_msgs__msg__LaserScan scan;
 
     char frame_id[75];
-    snprintf(frame_id, sizeof(frame_id), "%s/lds_01_link", namespace);
+    snprintf(frame_id, sizeof(frame_id), "%s/lidar_link", namespace);
     scan.header.frame_id.data = frame_id;
     scan.header.frame_id.size = strlen(frame_id);
     scan.header.frame_id.capacity = sizeof(frame_id);
