@@ -38,6 +38,11 @@ void process_odometry_msg()
             continue;
         }
 
+        // The motor board always sends every field: anything else is a misaligned frame
+        if (!msg.has_x || !msg.has_y || !msg.has_theta) {
+            continue;
+        }
+
         if (base_interface_trigger->odometry_callback != NULL) {
             base_interface_trigger->odometry_callback((float)msg.x, (float)msg.y, (float)msg.theta);
         }
@@ -49,16 +54,25 @@ void uart_callback_handler(const struct device *dev, void *user_data)
     while (uart_irq_update(dev) && uart_irq_is_pending(dev)) {
 
         if (k_uptime_get() - last_msg_timestamp > 5) {
-            if (rx_buf_pos == odom_size) {
-                k_msgq_put(&uart_msgq, rx_buf, K_NO_WAIT);
-            }
+            // The line was idle: this byte starts a new frame
             rx_buf_pos = 0;
         }
 
         if (uart_irq_rx_ready(dev)) {
-            int length = uart_fifo_read(dev, &rx_buf[rx_buf_pos], 1);
-            rx_buf_pos += length;
-            last_msg_timestamp = k_uptime_get();
+            uint8_t byte;
+
+            if (uart_fifo_read(dev, &byte, 1) == 1) {
+                // Bytes beyond odom_size are dropped until the next frame
+                if (rx_buf_pos < odom_size) {
+                    rx_buf[rx_buf_pos++] = byte;
+
+                    // Publish as soon as the frame is complete
+                    if (rx_buf_pos == odom_size) {
+                        k_msgq_put(&uart_msgq, rx_buf, K_NO_WAIT);
+                    }
+                }
+                last_msg_timestamp = k_uptime_get();
+            }
         }
     }
 }

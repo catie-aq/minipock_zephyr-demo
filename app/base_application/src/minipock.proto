@@ -10,7 +10,7 @@ message cmd_vel {
 }
 
 message odom {
-  float x = 1;
-  float y = 2;
-  float theta = 3;
+  optional float x = 1;
+  optional float y = 2;
+  optional float theta = 3;
 }
