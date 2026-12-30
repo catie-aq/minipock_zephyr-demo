@@ -7,6 +7,7 @@
 - [Base Application](app/base_application): Fix LaserScan and PoseStamped message buffers (`frame_id` size/capacity, `ranges`/`intensities` capacity).
 - [Base Application](app/base_application): Fix LiDAR angle truncation caused by integer division.
 - [Base Application](app/base_application): Fix LaserScan `angle_increment`, `angle_max` and wrap-around computation.
+- [Base Application](app/base_application): Fix UART odometry reception: RX buffer overflow, one-frame delay and misaligned frames.
 
 ## [v2.2.0]
 
