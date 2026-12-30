@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- [Base Application](app/base_application): Rename the LaserScan frame from `<namespace>/lds_01_link` to `<namespace>/lidar_link`.
+
 ### Fixed
 
 - [Base Application](app/base_application): Fix LaserScan and PoseStamped message buffers (`frame_id` size/capacity, `ranges`/`intensities` capacity).
