@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- [Base Application](app/base_application): Publish `odom_raw` as `nav_msgs/Odometry` (pose, robot-frame velocity computed on the board, fixed diagonal covariances) instead of `PoseStamped`.
+
 ### Fixed
 
 - [Base Application](app/base_application): Fix LaserScan and PoseStamped message buffers (`frame_id` size/capacity, `ranges`/`intensities` capacity).

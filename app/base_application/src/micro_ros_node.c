@@ -1,9 +1,9 @@
 #include <zephyr/kernel.h>
 
-#include <geometry_msgs/msg/pose_stamped.h>
 #include <geometry_msgs/msg/twist.h>
 #include <micro_ros_utilities/string_utilities.h>
 #include <microros_transports.h>
+#include <nav_msgs/msg/odometry.h>
 #include <rcl/init_options.h>
 #include <rclc/executor.h>
 #include <rclc/rclc.h>
@@ -116,45 +116,120 @@ void lidar_scan_callback(const float *range_to_send,
     }
 }
 
+/*
+ * Fixed diagonal covariances of the odometry, row-major 6x6 over (x, y, z, rot_x, rot_y, rot_z).
+ * The robot is planar: z, roll and pitch are not estimated and get a large variance so that
+ * consumers (robot_localization, Nav2) ignore them. A zero matrix would claim perfect certainty.
+ * Units: m^2, rad^2 for the pose; (m/s)^2, (rad/s)^2 for the twist.
+ */
+#define ODOM_POSE_COV_XY 1e-3
+#define ODOM_POSE_COV_YAW 1e-2
+#define ODOM_TWIST_COV_LINEAR 1e-3
+#define ODOM_TWIST_COV_YAW 1e-2
+#define ODOM_COV_UNUSED 1e6
+
+static void fill_diagonal_covariance(double cov[36], double xy, double yaw)
+{
+    const double diagonal[6] = { xy, xy, ODOM_COV_UNUSED, ODOM_COV_UNUSED, ODOM_COV_UNUSED, yaw };
+
+    memset(cov, 0, 36 * sizeof(double));
+    for (int i = 0; i < 6; i++) {
+        cov[i * 6 + i] = diagonal[i];
+    }
+}
+
+/* Wrap an angle difference to [-pi, pi] so that crossing +/-pi gives the shortest rotation. */
+static double wrap_angle(double angle)
+{
+    while (angle > M_PI) {
+        angle -= 2.0 * M_PI;
+    }
+    while (angle < -M_PI) {
+        angle += 2.0 * M_PI;
+    }
+    return angle;
+}
+
 void send_odometry_callback(float x, float y, float theta)
 {
-    // Convert x, y, theta to quaternion
-    float cy = cos((double)theta * 0.5);
-    float sy = sin((double)theta * 0.5);
-    float cp = cos(0.0 * 0.5);
-    float sp = sin(0.0 * 0.5);
-    float cr = cos(0.0 * 0.5);
-    float sr = sin(0.0 * 0.5);
+    static nav_msgs__msg__Odometry odom_msg;
+    static char frame_id[60];
+    static char child_frame_id[70];
+    static bool msg_initialized;
 
-    float q0 = cy * cp * cr + sy * sp * sr;
-    float q1 = cy * cp * sr - sy * sp * cr;
-    float q2 = sy * cp * sr + cy * sp * cr;
-    float q3 = sy * cp * cr - cy * sp * sr;
+    /* Previous pose and its local timestamp, used to derive the velocity */
+    static bool has_previous;
+    static double prev_x, prev_y, prev_theta;
+    static int64_t prev_time_ns;
 
-    // Convert to ROS message
-    static geometry_msgs__msg__PoseStamped pose_stamped_msg;
+    /* Local monotonic time of reception, in tick resolution (finer than k_uptime_get()) */
+    const int64_t now_ns = (int64_t)k_ticks_to_ns_floor64(k_uptime_ticks());
 
-    char frame_id[60];
+    if (!msg_initialized) {
+        fill_diagonal_covariance(odom_msg.pose.covariance, ODOM_POSE_COV_XY, ODOM_POSE_COV_YAW);
+        fill_diagonal_covariance(
+                odom_msg.twist.covariance, ODOM_TWIST_COV_LINEAR, ODOM_TWIST_COV_YAW);
+        msg_initialized = true;
+    }
+
+    /* Twist in the robot frame, from the difference between two successive poses */
+    double vx = 0.0, vy = 0.0, wz = 0.0;
+
+    if (has_previous && now_ns > prev_time_ns) {
+        const double dt = (double)(now_ns - prev_time_ns) * 1e-9;
+        const double dx = (double)x - prev_x;
+        const double dy = (double)y - prev_y;
+        const double dtheta = wrap_angle((double)theta - prev_theta);
+
+        /* Rotate the world-frame displacement into the robot frame at mid-step heading */
+        const double heading = prev_theta + 0.5 * dtheta;
+        const double c = cos(heading);
+        const double s = sin(heading);
+
+        vx = (c * dx + s * dy) / dt;
+        vy = (-s * dx + c * dy) / dt;
+        wz = dtheta / dt;
+    }
+
+    prev_x = x;
+    prev_y = y;
+    prev_theta = theta;
+    prev_time_ns = now_ns;
+    has_previous = true;
+
+    /* Header and frames (namespace may change after a reconnection) */
     snprintf(frame_id, sizeof(frame_id), "%s/odom", namespace);
-    pose_stamped_msg.header.frame_id.data = frame_id;
-    pose_stamped_msg.header.frame_id.size = strlen(frame_id);
-    pose_stamped_msg.header.frame_id.capacity = sizeof(frame_id);
+    odom_msg.header.frame_id.data = frame_id;
+    odom_msg.header.frame_id.size = strlen(frame_id);
+    odom_msg.header.frame_id.capacity = sizeof(frame_id);
 
-    pose_stamped_msg.header.stamp.sec = (int32_t)((ros_timestamp + k_uptime_get()) / 1000);
-    pose_stamped_msg.header.stamp.nanosec
-            = (uint32_t)((ros_timestamp + k_uptime_get()) % 1000) * 1000000;
+    snprintf(child_frame_id, sizeof(child_frame_id), "%s/base_footprint", namespace);
+    odom_msg.child_frame_id.data = child_frame_id;
+    odom_msg.child_frame_id.size = strlen(child_frame_id);
+    odom_msg.child_frame_id.capacity = sizeof(child_frame_id);
 
-    pose_stamped_msg.pose.position.x = (float)x;
-    pose_stamped_msg.pose.position.y = (float)y;
-    pose_stamped_msg.pose.position.z = 0;
+    const int64_t stamp_ns = (int64_t)ros_timestamp * 1000000LL + now_ns;
+    odom_msg.header.stamp.sec = (int32_t)(stamp_ns / 1000000000LL);
+    odom_msg.header.stamp.nanosec = (uint32_t)(stamp_ns % 1000000000LL);
 
-    pose_stamped_msg.pose.orientation.w = q0;
-    pose_stamped_msg.pose.orientation.x = q1;
-    pose_stamped_msg.pose.orientation.y = q2;
-    pose_stamped_msg.pose.orientation.z = q3;
+    /* Pose: planar, yaw-only quaternion */
+    odom_msg.pose.pose.position.x = x;
+    odom_msg.pose.pose.position.y = y;
+    odom_msg.pose.pose.position.z = 0.0;
+    odom_msg.pose.pose.orientation.x = 0.0;
+    odom_msg.pose.pose.orientation.y = 0.0;
+    odom_msg.pose.pose.orientation.z = sin((double)theta * 0.5);
+    odom_msg.pose.pose.orientation.w = cos((double)theta * 0.5);
+
+    odom_msg.twist.twist.linear.x = vx;
+    odom_msg.twist.twist.linear.y = vy;
+    odom_msg.twist.twist.linear.z = 0.0;
+    odom_msg.twist.twist.angular.x = 0.0;
+    odom_msg.twist.twist.angular.y = 0.0;
+    odom_msg.twist.twist.angular.z = wz;
 
     if (state == CONNECTED) {
-        if (rcl_publish(&odom_publisher, &pose_stamped_msg, NULL) != RCL_RET_OK) {
+        if (rcl_publish(&odom_publisher, &odom_msg, NULL) != RCL_RET_OK) {
             LOG_ERR("Failed to publish odometry message");
         }
     }
@@ -167,7 +242,7 @@ void init_odometry_publisher(rcl_node_t *node)
     snprintf(odom_topic_name, sizeof(odom_topic_name), "/%s/odom_raw", namespace);
     rclc_publisher_init_best_effort(&odom_publisher,
             node,
-            ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, PoseStamped),
+            ROSIDL_GET_MSG_TYPE_SUPPORT(nav_msgs, msg, Odometry),
             odom_topic_name);
 }
 
