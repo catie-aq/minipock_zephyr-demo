@@ -24,6 +24,16 @@ static int rx_buf_pos;
 
 K_MSGQ_DEFINE(uart_msgq, odom_size, 10, 4);
 
+// The motor board ends a frame after 5 ms of silence on the line
+#define COMMAND_FRAME_GAP_MS 10
+
+// Protects the UART transmission and the command state below
+static K_MUTEX_DEFINE(command_mutex);
+static int64_t last_command_uptime;
+static int64_t last_command_end;
+static bool command_active;
+static bool estop_latched;
+
 void process_odometry_msg()
 {
     static char data[odom_size];
@@ -63,6 +73,45 @@ void uart_callback_handler(const struct device *dev, void *user_data)
     }
 }
 
+// Writes one command frame. command_mutex must be held.
+static void write_command(const cmd_vel *msg)
+{
+    uint8_t buffer[cmd_vel_size];
+
+    pb_ostream_t stream = pb_ostream_from_buffer(buffer, sizeof(buffer));
+
+    if (!pb_encode(&stream, cmd_vel_fields, msg)) {
+        return;
+    }
+
+    // If the length is still 0, manually add a dummy field
+    if (stream.bytes_written == 0) {
+        buffer[0] = 0x00; // Add a dummy byte
+        stream.bytes_written = 1;
+    }
+
+    // Keep the line idle between frames, or the motor board merges them
+    int64_t gap_ms = last_command_end + COMMAND_FRAME_GAP_MS - k_uptime_get();
+    if (gap_ms > 0) {
+        k_msleep(gap_ms);
+    }
+
+    for (int i = 0; i < stream.bytes_written; i++) {
+        uart_poll_out(uart_dev, buffer[i]);
+    }
+
+    last_command_end = k_uptime_get();
+}
+
+// Sends a null command. command_mutex must be held.
+static void write_stop(void)
+{
+    static const cmd_vel stop_msg = cmd_vel_init_zero;
+
+    command_active = false;
+    write_command(&stop_msg);
+}
+
 void send_command(float linear_x,
         float linear_y,
         float linear_z,
@@ -78,22 +127,56 @@ void send_command(float linear_x,
     msg.angular_y = angular_y;
     msg.angular_z = angular_z;
 
-    uint8_t buffer[cmd_vel_size];
+    k_mutex_lock(&command_mutex, K_FOREVER);
+    if (!estop_latched) {
+        last_command_uptime = k_uptime_get();
+        command_active = true;
+        write_command(&msg);
+    }
+    k_mutex_unlock(&command_mutex);
+}
 
-    pb_ostream_t stream = pb_ostream_from_buffer(buffer, sizeof(buffer));
+void base_interface_stop(void)
+{
+    k_mutex_lock(&command_mutex, K_FOREVER);
+    write_stop();
+    k_mutex_unlock(&command_mutex);
+}
 
-    if (!pb_encode(&stream, cmd_vel_fields, &msg)) {
+void base_interface_set_estop(bool active)
+{
+    k_mutex_lock(&command_mutex, K_FOREVER);
+    estop_latched = active;
+    // Also on release: the robot only moves again on a new command
+    write_stop();
+    k_mutex_unlock(&command_mutex);
+}
+
+// Independent from the micro-ROS thread, which can block when the link is lost
+static void command_watchdog(void)
+{
+    if (!device_is_ready(uart_dev)) {
+        LOG_ERR("UART device not found!");
         return;
     }
 
-    // If the length is still 0, manually add a dummy field
-    if (stream.bytes_written == 0) {
-        buffer[0] = 0x00; // Add a dummy byte
-        stream.bytes_written = 1;
-    }
+    while (1) {
+        int64_t wait_ms = CONFIG_CMD_VEL_STOP_PERIOD_MS;
 
-    for (int i = 0; i < stream.bytes_written; i++) {
-        uart_poll_out(uart_dev, buffer[i]);
+        k_mutex_lock(&command_mutex, K_FOREVER);
+        int64_t remaining_ms = last_command_uptime + CONFIG_CMD_VEL_TIMEOUT_MS - k_uptime_get();
+
+        if (command_active && remaining_ms > 0) {
+            wait_ms = MIN(wait_ms, remaining_ms);
+        } else {
+            if (command_active) {
+                LOG_WRN("No cmd_vel for %d ms, stopping", CONFIG_CMD_VEL_TIMEOUT_MS);
+            }
+            write_stop();
+        }
+        k_mutex_unlock(&command_mutex);
+
+        k_msleep(wait_ms);
     }
 }
 
@@ -130,3 +213,5 @@ int init_base_interface(struct base_interface_trigger *trigger)
 }
 
 K_THREAD_DEFINE(uart_rx_thread, 1024, process_odometry_msg, NULL, NULL, NULL, 5, 0, 0);
+// Higher priority than the micro-ROS thread
+K_THREAD_DEFINE(command_watchdog_thread, 1024, command_watchdog, NULL, NULL, NULL, 1, 0, 0);

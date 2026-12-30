@@ -504,6 +504,9 @@ void disable_cmd_vel(void)
 {
     estop_active = true;
 
+    // First, whatever the connection state
+    base_interface_set_estop(true);
+
     if (state != CONNECTED) {
         LOG_WRN("Cannot disable cmd_vel, node is not connected");
         return;
@@ -519,6 +522,7 @@ void disable_cmd_vel(void)
 void enable_cmd_vel(void)
 {
     estop_active = false;
+    base_interface_set_estop(false);
 
     if (state != CONNECTED) {
         LOG_WRN("Cannot enable cmd_vel, node is not connected");
@@ -563,6 +567,7 @@ void spin_micro_ros_node(void)
                 }
                 break;
             case DISCONNECTED:
+                base_interface_stop();
                 LOG_WRN("Agent disconnected");
                 // k_timer_stop(&my_timer);
                 destroy_micro_ros_node();
