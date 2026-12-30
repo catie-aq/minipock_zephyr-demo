@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- [Base Application](app/base_application): Stop the robot when `cmd_vel` times out (`CONFIG_CMD_VEL_TIMEOUT_MS`), when the micro-ROS agent is lost and on the web emergency stop.
 - [Base Application](app/base_application): Fix LaserScan and PoseStamped message buffers (`frame_id` size/capacity, `ranges`/`intensities` capacity).
 - [Base Application](app/base_application): Fix LiDAR angle truncation caused by integer division.
 - [Base Application](app/base_application): Fix LaserScan `angle_increment`, `angle_max` and wrap-around computation.

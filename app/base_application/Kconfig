@@ -14,4 +14,20 @@ config ROS_NAMESPACE
     string "ROS Namespace"
     default ""
 
+config CMD_VEL_TIMEOUT_MS
+    int "cmd_vel timeout (ms)"
+    default 300
+    range 50 10000
+    help
+      Maximum time without a new cmd_vel before a null command is sent to
+      the motor board, which otherwise keeps applying the last one received.
+
+config CMD_VEL_STOP_PERIOD_MS
+    int "Null command period (ms)"
+    default 100
+    range 20 1000
+    help
+      Period at which the null command is repeated while no cmd_vel is
+      received or while the emergency stop is active.
+
 rsource "drivers/Kconfig"
